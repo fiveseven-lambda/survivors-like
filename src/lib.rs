@@ -49,9 +49,10 @@ pub fn app() {
         .add_systems(Update, update_title_screen.run_if(in_state(State::Title)))
         .add_systems(OnEnter(State::Running), start)
         .add_systems(
-            Update,
+            PreUpdate,
             update_direction.run_if(in_state(State::Running).and_then(on_message::<CursorMoved>)),
         )
+        .add_systems(PreUpdate, command.run_if(in_state(State::Running)))
         .add_systems(Update, move_player.run_if(in_state(State::Running)))
         .add_systems(Update, update_player.run_if(in_state(State::Running)))
         .add_systems(
@@ -64,6 +65,7 @@ pub fn app() {
         .add_systems(Update, move_bullets.run_if(in_state(State::Running)))
         .add_systems(Update, spawn_bullets.run_if(in_state(State::Running)))
         .add_systems(Update, update_counters.run_if(in_state(State::Running)))
+        .add_systems(PostUpdate, reset_blink.run_if(in_state(State::Running)))
         .add_systems(OnEnter(State::Result), setup_result_screen)
         .add_systems(Update, update_result_screen.run_if(in_state(State::Result)))
         .add_systems(OnExit(State::Result), reset)
@@ -119,7 +121,7 @@ enum Triangle {
 struct PlayerVelocity {
     direction: Vec2,
     speed: f32,
-    velocity: Vec2,
+    blink: f32,
 }
 
 #[derive(Resource)]
@@ -504,7 +506,7 @@ fn start(
     commands.insert_resource(PlayerVelocity {
         direction,
         speed,
-        velocity: direction.normalize_or(Vec2::X) * speed,
+        blink: 0.0,
     });
     commands.insert_resource(Player {
         position: Vec2::ZERO,
@@ -554,13 +556,27 @@ fn update_direction(
 ) {
     if let Some(direction) = calculate_direction(*window, *camera) {
         player.direction = direction;
-        player.velocity = direction.normalize_or(Vec2::X) * player.speed;
     }
 }
 
 fn calculate_direction(window: &Window, camera: (&Camera, &GlobalTransform)) -> Option<Vec2> {
     let cursor = window.cursor_position()?;
     camera.0.viewport_to_world_2d(camera.1, cursor).ok()
+}
+
+fn command(
+    mut keyboard_inputs: MessageReader<bevy::input::keyboard::KeyboardInput>,
+    mut player: ResMut<PlayerVelocity>,
+) {
+    for input in keyboard_inputs.read() {
+        if input.key_code == KeyCode::KeyF && input.state == bevy::input::ButtonState::Pressed {
+            player.blink += 4.0;
+        }
+    }
+}
+
+fn reset_blink(mut player: ResMut<PlayerVelocity>) {
+    player.blink = 0.0;
 }
 
 fn move_player(
@@ -570,7 +586,9 @@ fn move_player(
     field: Res<Field>,
     time: Res<Time>,
 ) {
-    let pos_float = player.position + player_velocity.velocity * time.delta_secs();
+    let pos_float = player.position
+        + player_velocity.direction.normalize_or(Vec2::X)
+            * (player_velocity.speed * time.delta_secs() + player_velocity.blink);
     let pos_int = pos_float.as_ivec2();
     let field_size = FIELD_SIZE.as_ivec2();
     let q = pos_int.div_euclid(field_size) * field_size;
@@ -639,7 +657,10 @@ fn move_enemies(
                 enemy_velocity += diff / enemy_distance_squared;
             }
         }
-        let new_pos = old_pos + (enemy_velocity - player.velocity) * time.delta_secs();
+        let player_direction = player.direction.normalize_or(Vec2::X);
+        let new_pos = old_pos
+            + (enemy_velocity - player_direction * player.speed) * time.delta_secs()
+            - player_direction * player.blink;
         transform.translation = new_pos.extend(0.0);
     }
 }
@@ -742,8 +763,11 @@ fn move_bullets(
                 });
             } else {
                 let bullet_velocity = 20.0 * relative_pos.normalize_or_zero();
-                bullet_transform.translation +=
-                    (time.delta_secs() * (bullet_velocity - player.velocity)).extend(0.0);
+                let player_direction = player.direction.normalize_or(Vec2::X);
+                bullet_transform.translation += (time.delta_secs()
+                    * (bullet_velocity - player_direction * player.speed)
+                    - player_direction * player.blink)
+                    .extend(0.0);
             }
         }
     }
