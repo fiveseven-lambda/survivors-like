@@ -1,6 +1,8 @@
 use std::sync::Mutex;
 
+use bevy::app::MainScheduleOrder;
 use bevy::ecs::entity::{Entities, EntityIndex};
+use bevy::ecs::schedule::ScheduleLabel;
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -27,49 +29,54 @@ const RESOURCE_COLORS: [Color; 4] = [
 
 #[wasm_bindgen]
 pub fn app() {
-    App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                canvas: Some(String::from("#app")),
-                ..default()
-            }),
+    let mut app = App::new();
+    app.add_schedule(Schedule::new(MovePlayer));
+    app.world_mut()
+        .resource_mut::<MainScheduleOrder>()
+        .insert_before(Update, MovePlayer);
+    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+        primary_window: Some(Window {
+            canvas: Some(String::from("#app")),
             ..default()
-        }))
-        .add_systems(Startup, setup)
-        .add_systems(
-            Update,
-            update_camera.run_if(on_message::<bevy::window::WindowResized>),
-        )
-        .add_systems(OnEnter(State::Loading), setup_loading_screen)
-        .add_systems(
-            Update,
-            update_loading_screen.run_if(in_state(State::Loading)),
-        )
-        .add_systems(OnEnter(State::Title), setup_title_screen)
-        .add_systems(Update, update_title_screen.run_if(in_state(State::Title)))
-        .add_systems(OnEnter(State::Running), start)
-        .add_systems(
-            Update,
-            update_direction.run_if(in_state(State::Running).and_then(on_message::<CursorMoved>)),
-        )
-        .add_systems(Update, move_player.run_if(in_state(State::Running)))
-        .add_systems(Update, update_player.run_if(in_state(State::Running)))
-        .add_systems(
-            Update,
-            (move_enemies, update_enemies)
-                .chain()
-                .run_if(in_state(State::Running)),
-        )
-        .add_systems(Update, spawn_enemies.run_if(in_state(State::Running)))
-        .add_systems(Update, move_bullets.run_if(in_state(State::Running)))
-        .add_systems(Update, spawn_bullets.run_if(in_state(State::Running)))
-        .add_systems(Update, update_counters.run_if(in_state(State::Running)))
-        .add_systems(OnEnter(State::Result), setup_result_screen)
-        .add_systems(Update, update_result_screen.run_if(in_state(State::Result)))
-        .add_systems(OnExit(State::Result), reset)
-        .insert_resource(RandomSource(StdRng::from_seed(seed())))
-        .insert_state(State::Loading)
-        .run();
+        }),
+        ..default()
+    }))
+    .add_systems(Startup, setup)
+    .add_systems(
+        Update,
+        update_camera.run_if(on_message::<bevy::window::WindowResized>),
+    )
+    .add_systems(OnEnter(State::Loading), setup_loading_screen)
+    .add_systems(
+        Update,
+        update_loading_screen.run_if(in_state(State::Loading)),
+    )
+    .add_systems(OnEnter(State::Title), setup_title_screen)
+    .add_systems(Update, update_title_screen.run_if(in_state(State::Title)))
+    .add_systems(OnEnter(State::Running), start)
+    .add_systems(
+        Update,
+        update_direction.run_if(in_state(State::Running).and_then(on_message::<CursorMoved>)),
+    )
+    .add_systems(Update, command.run_if(in_state(State::Running)))
+    .add_systems(MovePlayer, move_player.run_if(in_state(State::Running)))
+    .add_systems(Update, update_player.run_if(in_state(State::Running)))
+    .add_systems(
+        Update,
+        (move_enemies, update_enemies)
+            .chain()
+            .run_if(in_state(State::Running)),
+    )
+    .add_systems(Update, spawn_enemies.run_if(in_state(State::Running)))
+    .add_systems(Update, move_bullets.run_if(in_state(State::Running)))
+    .add_systems(Update, spawn_bullets.run_if(in_state(State::Running)))
+    .add_systems(Update, update_counters.run_if(in_state(State::Running)))
+    .add_systems(OnEnter(State::Result), setup_result_screen)
+    .add_systems(Update, update_result_screen.run_if(in_state(State::Result)))
+    .add_systems(OnExit(State::Result), reset)
+    .insert_resource(RandomSource(StdRng::from_seed(seed())))
+    .insert_state(State::Loading)
+    .run();
 }
 
 #[derive(Resource)]
@@ -119,8 +126,11 @@ enum Triangle {
 struct PlayerVelocity {
     direction: Vec2,
     speed: f32,
-    velocity: Vec2,
+    blink: f32,
 }
+
+#[derive(Resource)]
+struct PlayerDelta(Vec2);
 
 #[derive(Resource)]
 struct Player {
@@ -130,6 +140,9 @@ struct Player {
     kill: f32,
     resources: [f32; 4],
 }
+
+#[derive(ScheduleLabel, Clone, PartialEq, Eq, Hash, Debug)]
+struct MovePlayer;
 
 #[derive(Component)]
 struct EnemySource {
@@ -504,8 +517,9 @@ fn start(
     commands.insert_resource(PlayerVelocity {
         direction,
         speed,
-        velocity: direction.normalize_or(Vec2::X) * speed,
+        blink: 0.0,
     });
+    commands.insert_resource(PlayerDelta(Vec2::ZERO));
     commands.insert_resource(Player {
         position: Vec2::ZERO,
         health: 1.0,
@@ -554,7 +568,6 @@ fn update_direction(
 ) {
     if let Some(direction) = calculate_direction(*window, *camera) {
         player.direction = direction;
-        player.velocity = direction.normalize_or(Vec2::X) * player.speed;
     }
 }
 
@@ -563,14 +576,28 @@ fn calculate_direction(window: &Window, camera: (&Camera, &GlobalTransform)) -> 
     camera.0.viewport_to_world_2d(camera.1, cursor).ok()
 }
 
+fn command(
+    mut keyboard_inputs: MessageReader<bevy::input::keyboard::KeyboardInput>,
+    mut player: ResMut<PlayerVelocity>,
+) {
+    for input in keyboard_inputs.read() {
+        if input.key_code == KeyCode::KeyF && input.state == bevy::input::ButtonState::Pressed {
+            player.blink += 4.0;
+        }
+    }
+}
+
 fn move_player(
     mut player: ResMut<Player>,
+    mut player_delta: ResMut<PlayerDelta>,
     mut background: Single<&mut Sprite>,
-    player_velocity: Res<PlayerVelocity>,
+    mut player_velocity: ResMut<PlayerVelocity>,
     field: Res<Field>,
     time: Res<Time>,
 ) {
-    let pos_float = player.position + player_velocity.velocity * time.delta_secs();
+    player_delta.0 = player_velocity.direction.normalize_or(Vec2::X)
+        * (player_velocity.speed * time.delta_secs() + player_velocity.blink);
+    let pos_float = player.position + player_delta.0;
     let pos_int = pos_float.as_ivec2();
     let field_size = FIELD_SIZE.as_ivec2();
     let q = pos_int.div_euclid(field_size) * field_size;
@@ -586,6 +613,7 @@ fn move_player(
         },
         VIEW_SIZE,
     ));
+    player_velocity.blink = 0.0;
 }
 
 fn update_player(
@@ -613,7 +641,7 @@ fn update_player(
 fn move_enemies(
     mut enemies: Query<(Entity, &Enemy, &mut Transform)>,
     enemies_bvh: Res<EnemiesBvh>,
-    player: Res<PlayerVelocity>,
+    player_delta: Res<PlayerDelta>,
     time: Res<Time>,
 ) {
     for (entity, enemy, mut transform) in &mut enemies {
@@ -639,7 +667,7 @@ fn move_enemies(
                 enemy_velocity += diff / enemy_distance_squared;
             }
         }
-        let new_pos = old_pos + (enemy_velocity - player.velocity) * time.delta_secs();
+        let new_pos = old_pos + enemy_velocity * time.delta_secs() - player_delta.0;
         transform.translation = new_pos.extend(0.0);
     }
 }
@@ -714,7 +742,7 @@ fn move_bullets(
     bullets: Query<(Entity, &mut Transform), With<Bullet>>,
     entities: &Entities,
     enemies_bvh: Res<EnemiesBvh>,
-    player: Res<PlayerVelocity>,
+    player_delta: Res<PlayerDelta>,
     time: Res<Time>,
 ) {
     for (bullet_entity, mut bullet_transform) in bullets {
@@ -743,7 +771,7 @@ fn move_bullets(
             } else {
                 let bullet_velocity = 20.0 * relative_pos.normalize_or_zero();
                 bullet_transform.translation +=
-                    (time.delta_secs() * (bullet_velocity - player.velocity)).extend(0.0);
+                    (time.delta_secs() * bullet_velocity - player_delta.0).extend(0.0);
             }
         }
     }
