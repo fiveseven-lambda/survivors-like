@@ -31,7 +31,13 @@ const PLAYER_THETA: f32 = std::f32::consts::PI / PLAYER_RESOLUTION as f32;
 #[wasm_bindgen]
 pub fn app() {
     App::new()
-        .add_plugins(DefaultPlugins)
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                canvas: Some(String::from("#app")),
+                ..default()
+            }),
+            ..default()
+        }))
         .add_systems(Startup, setup)
         .add_systems(
             Update,
