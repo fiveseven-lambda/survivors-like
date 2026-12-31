@@ -1,12 +1,16 @@
 use std::sync::Mutex;
 
 use bevy::asset::RenderAssetUsages;
+use bevy::ecs::entity::{Entities, EntityIndex};
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::sprite_render::AlphaMode2d;
 use bevy::tasks::prelude::*;
+use parry2d::bounding_volume::Aabb;
+use parry2d::partitioning::{Bvh, BvhWorkspace};
+use parry2d::query::PointQuery;
 use rand::prelude::*;
 use wasm_bindgen::prelude::*;
 use wgpu::util::DeviceExt;
@@ -16,7 +20,10 @@ const VIEW_SIZE: Vec2 = vec2(64.0, 36.0);
 const FIELD_SIZE: UVec2 = uvec2(64 * 16, 64 * 9);
 const FIELD_WIDTH: usize = FIELD_SIZE.x as usize;
 const FIELD_HEIGHT: usize = FIELD_SIZE.y as usize;
-const FIELD_VIEW_SIZE: Vec2 = vec2(48.0, 36.0);
+const FIELD_HALF_WIDTH: f32 = FIELD_WIDTH as f32 / 2.0;
+const FIELD_HALF_HEIGHT: f32 = FIELD_HEIGHT as f32 / 2.0;
+const FIELD_HALF_SIZE: Vec2 = vec2(FIELD_HALF_WIDTH, FIELD_HALF_HEIGHT);
+const FIELD_CLIP: Vec2 = vec2(48.0, 36.0);
 const FIELD_GENERATION_STEPS: usize = 1024;
 const RESOURCE_COLORS: [Color; 4] = [
     Color::hsv(160.0, 0.6, 0.8),
@@ -54,6 +61,16 @@ pub fn app() {
         .add_systems(Update, update_direction.run_if(on_message::<CursorMoved>))
         .add_systems(Update, command.run_if(in_state(State::Running)))
         .add_systems(Update, move_player.in_set(Running))
+        .add_systems(Update, update_player.in_set(Running))
+        .add_systems(Update, (move_enemies, update_enemies).in_set(Running))
+        .add_systems(Update, update_enemy_source.in_set(Running))
+        .add_systems(Update, move_bullets.in_set(Running))
+        .add_systems(Update, spawn_bullets.in_set(Running))
+        .add_systems(Update, update_counters.in_set(Running))
+        .add_systems(OnEnter(State::Result), setup_result_screen)
+        .add_systems(Update, update_result_screen.run_if(in_state(State::Result)))
+        .add_systems(OnExit(State::Result), reset)
+        .insert_resource(RandomSource(StdRng::from_seed(seed())))
         .configure_sets(
             Update,
             Running.run_if(in_state(State::Running)).after(command),
@@ -92,11 +109,18 @@ enum State {
 #[derive(Resource)]
 struct AssetHandles {
     font: Handle<Font>,
+    player_color: Handle<ColorMaterial>,
     resource_colors: [Handle<ColorMaterial>; 4],
-    default_color: Handle<ColorMaterial>,
+    counter_background: Handle<Mesh>,
+    enemy_source: Handle<Mesh>,
+    enemy: Handle<Mesh>,
+    enemy_color: Handle<ColorMaterial>,
     backdrop: Handle<Mesh>,
     backdrop_color: Handle<ColorMaterial>,
+    bullet: Handle<Mesh>,
+    bullet_color: Handle<ColorMaterial>,
     loading_circle: Handle<Mesh>,
+    loading_circle_color: Handle<ColorMaterial>,
     player_inner_triangle: Handle<Mesh>,
     player_outer_triangle: Handle<Mesh>,
 }
@@ -135,11 +159,58 @@ struct PlayerDisplacement(Vec2);
 #[derive(Resource)]
 struct PlayerPosition(Vec2);
 
+#[derive(Resource)]
+struct Player {
+    health: f32,
+    max_health: f32,
+    kill: f32,
+    resources: [f32; 4],
+}
+
+#[derive(Component)]
+struct EnemySource {
+    radius: f32,
+    health: u32,
+    reward: f32,
+    move_timer: std::time::Duration,
+    move_interval: std::time::Duration,
+    spawn_timer: std::time::Duration,
+    spawn_interval: std::time::Duration,
+    stroke: Handle<Mesh>,
+    stroke_color: Handle<ColorMaterial>,
+}
+
 #[derive(Component)]
 struct Enemy {
     radius: f32,
     health: u32,
     reward: f32,
+}
+
+#[derive(Resource)]
+struct EnemiesBvh(Bvh);
+
+#[derive(Resource)]
+struct EnemiesBvhOptimizer {
+    workspace: BvhWorkspace,
+    counter: u32,
+}
+
+#[derive(Component)]
+struct Gun {
+    timer: std::time::Duration,
+    interval: std::time::Duration,
+    bullet: Handle<Mesh>,
+    bullet_color: Handle<ColorMaterial>,
+}
+
+#[derive(Component)]
+struct Bullet;
+
+#[derive(Component)]
+enum Counter {
+    Kill,
+    Resource(usize),
 }
 
 fn setup(
@@ -174,17 +245,21 @@ fn setup(
     commands.insert_resource(RandomSource(StdRng::from_seed(seed())));
 
     let sin_theta = PLAYER_THETA.sin();
+    let white = materials.add(Color::WHITE);
+    let black = materials.add(Color::BLACK);
 
     let asset_handles = AssetHandles {
         font: asset_server.load("Ubuntu-Regular.ttf"),
+        player_color: white,
         resource_colors: RESOURCE_COLORS.map(|color| materials.add(color)),
-        default_color: materials.add(ColorMaterial {
-            color: Color::WHITE,
-            alpha_mode: AlphaMode2d::Blend,
-            ..default()
-        }),
+        counter_background: meshes.add(Rectangle::new(7.0, 1.5)),
+        enemy_source: meshes.add(Circle::new(10.0)),
+        enemy: meshes.add(Circle::new(1.0).to_ring(0.2)),
+        enemy_color: black.clone(),
         backdrop: meshes.add(Rectangle::from_size(VIEW_SIZE)),
         backdrop_color: materials.add(Color::hsva(0.0, 0.0, 0.0, 0.8)),
+        bullet: meshes.add(Circle::new(0.2)),
+        bullet_color: black.clone(),
         loading_circle: {
             let outer_radius = 5.0;
             let inner_radius = 4.0;
@@ -209,6 +284,11 @@ fn setup(
                 .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors),
             )
         },
+        loading_circle_color: materials.add(ColorMaterial {
+            color: Color::WHITE,
+            alpha_mode: AlphaMode2d::Blend,
+            ..default()
+        }),
         player_inner_triangle: meshes.add(Triangle2d::new(
             Vec2::new(0.0, 0.0),
             Vec2::new(-PLAYER_RADIUS, -PLAYER_RADIUS * sin_theta),
@@ -224,7 +304,7 @@ fn setup(
     commands.spawn((
         LoadingCircle,
         Mesh2d(asset_handles.loading_circle.clone()),
-        MeshMaterial2d(asset_handles.default_color.clone()),
+        MeshMaterial2d(asset_handles.loading_circle_color.clone()),
         Transform::from_xyz(0.0, 0.0, 2.0),
     ));
 
@@ -364,6 +444,7 @@ fn fetch_field(mut commands: Commands) {
 fn setup_title_screen(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
+    mut random_source: ResMut<RandomSource>,
     asset_handles: Res<AssetHandles>,
     field: Res<Field>,
 ) {
@@ -386,7 +467,7 @@ fn setup_title_screen(
     field_image_sampler_descriptor.set_address_mode(ImageAddressMode::Repeat);
     field_image.sampler = ImageSampler::Descriptor(field_image_sampler_descriptor);
     let mut field_sprite = Sprite::from_image(images.add(field_image));
-    field_sprite.rect = Some(Rect::from_center_size(Vec2::ZERO, FIELD_VIEW_SIZE));
+    field_sprite.rect = Some(Rect::from_center_size(Vec2::ZERO, FIELD_CLIP));
     commands.spawn((field_sprite, Transform::from_xyz(0.0, 0.0, -1.0)));
 
     let cos_theta = PLAYER_THETA.cos();
@@ -397,7 +478,7 @@ fn setup_title_screen(
         commands.spawn((
             PlayerTriangle(Triangle::Inner, cos_theta),
             Mesh2d(asset_handles.player_inner_triangle.clone()),
-            MeshMaterial2d(asset_handles.default_color.clone()),
+            MeshMaterial2d(asset_handles.player_color.clone()),
             Transform {
                 scale: Vec3::new(1.0, 0.0, 1.0),
                 rotation: inner_rotation,
@@ -411,12 +492,39 @@ fn setup_title_screen(
         commands.spawn((
             PlayerTriangle(Triangle::Outer, cos_theta),
             Mesh2d(asset_handles.player_outer_triangle.clone()),
-            MeshMaterial2d(asset_handles.default_color.clone()),
+            MeshMaterial2d(asset_handles.player_color.clone()),
             Transform {
                 scale: Vec3::new(cos_theta, 1.0, 1.0),
                 rotation: outer_rotation,
                 translation: outer_translation.extend(0.0),
             },
+        ));
+    }
+
+    for _ in 0..10 {
+        commands.spawn((
+            EnemySource {
+                move_timer: std::time::Duration::ZERO,
+                move_interval: std::time::Duration::from_millis(1),
+                spawn_timer: std::time::Duration::ZERO,
+                spawn_interval: std::time::Duration::from_millis(1000),
+                stroke: asset_handles.enemy.clone(),
+                stroke_color: asset_handles.enemy_color.clone(),
+                radius: 1.0,
+                health: 10,
+                reward: 1.0,
+            },
+            Mesh2d(asset_handles.enemy_source.clone()),
+            MeshMaterial2d(asset_handles.enemy_color.clone()),
+            Transform::from_translation(Vec3 {
+                x: random_source
+                    .0
+                    .random_range(-FIELD_HALF_WIDTH..FIELD_HALF_WIDTH),
+                y: random_source
+                    .0
+                    .random_range(-FIELD_HALF_HEIGHT..FIELD_HALF_HEIGHT),
+                z: 0.0,
+            }),
         ));
     }
 
@@ -429,11 +537,74 @@ fn setup_title_screen(
             ..default()
         },
         Transform {
-            translation: Vec2::ZERO.extend(2.0),
+            translation: Vec2::ZERO.extend(1.0),
             rotation: Quat::IDENTITY,
             scale: Vec2::splat(1.0 / 16.0).extend(1.0),
         },
     ));
+
+    commands.spawn((
+        Counter::Kill,
+        Mesh2d(asset_handles.counter_background.clone()),
+        MeshMaterial2d(asset_handles.enemy_color.clone()),
+        Transform::from_translation(Vec3 {
+            x: 28.0,
+            y: 17.0,
+            z: 0.0,
+        }),
+    ));
+
+    commands.spawn((
+        Counter::Kill,
+        Text2d(String::from("0")),
+        TextFont {
+            font: FontSource::Handle(asset_handles.font.clone()),
+            font_size: FontSize::from(24.0),
+            ..default()
+        },
+        Transform {
+            translation: Vec3 {
+                x: 31.0,
+                y: 16.0,
+                z: 0.0,
+            },
+            rotation: Quat::IDENTITY,
+            scale: Vec2::splat(1.0 / 16.0).extend(0.0),
+        },
+        bevy::sprite::Anchor::BOTTOM_RIGHT,
+    ));
+    for (index, &color) in RESOURCE_COLORS.iter().enumerate() {
+        commands.spawn((
+            Counter::Resource(index),
+            Mesh2d(asset_handles.counter_background.clone()),
+            MeshMaterial2d(asset_handles.resource_colors[index].clone()),
+            Transform::from_translation(Vec3 {
+                x: 28.0,
+                y: 15.0 - 2.0 * index as f32,
+                z: 0.0,
+            }),
+        ));
+
+        commands.spawn((
+            Counter::Resource(index),
+            Text2d(String::from("0")),
+            TextFont {
+                font: FontSource::Handle(asset_handles.font.clone()),
+                font_size: FontSize::from(24.0),
+                ..default()
+            },
+            Transform {
+                translation: Vec3 {
+                    x: 31.0,
+                    y: 14.0 - 2.0 * index as f32,
+                    z: 0.0,
+                },
+                rotation: Quat::IDENTITY,
+                scale: Vec2::splat(1.0 / 16.0).extend(0.0),
+            },
+            bevy::sprite::Anchor::BOTTOM_RIGHT,
+        ));
+    }
 }
 
 fn update_title_screen(
@@ -451,6 +622,7 @@ fn start(
     mut commands: Commands,
     window: Single<&Window>,
     camera: Single<(&Camera, &GlobalTransform)>,
+    asset_handles: Res<AssetHandles>,
 ) {
     commands.despawn_all::<With<Title>>();
     let direction = calculate_direction(*window, *camera).unwrap_or(Vec2::X);
@@ -458,6 +630,24 @@ fn start(
     commands.insert_resource(PlayerSpeed(10.0));
     commands.insert_resource(PlayerDisplacement(Vec2::ZERO));
     commands.insert_resource(PlayerPosition(Vec2::ZERO));
+    commands.insert_resource(Player {
+        health: 1.0,
+        max_health: 1.0,
+        kill: 0.0,
+        resources: [0.0; 4],
+    });
+    commands.insert_resource(EnemiesBvh(Bvh::new()));
+    commands.insert_resource(EnemiesBvhOptimizer {
+        workspace: BvhWorkspace::default(),
+        counter: 0,
+    });
+
+    commands.spawn(Gun {
+        timer: std::time::Duration::ZERO,
+        interval: std::time::Duration::from_millis(400),
+        bullet: asset_handles.bullet.clone(),
+        bullet_color: asset_handles.bullet_color.clone(),
+    });
 }
 
 fn update_direction(
@@ -493,10 +683,12 @@ fn command(
 }
 
 fn move_player(
+    mut player: ResMut<Player>,
     mut player_position: ResMut<PlayerPosition>,
     mut background: Single<&mut Sprite>,
     player_displacement: Res<PlayerDisplacement>,
     field: Res<Field>,
+    time: Res<Time>,
 ) {
     let pos_float = player_position.0 + player_displacement.0;
     let pos_int = pos_float.as_ivec2();
@@ -506,11 +698,277 @@ fn move_player(
     let IVec2 { x: column, y: row } = pos_int - q;
     let row = (-row).rem_euclid(FIELD_HEIGHT as i32);
     let cell = field.0[row as usize * FIELD_WIDTH + column as usize];
+    player.resources[cell as usize] += time.delta_secs();
     background.rect = Some(Rect::from_center_size(
         Vec2 {
             x: player_position.0.x,
             y: -player_position.0.y,
         },
-        FIELD_VIEW_SIZE,
+        FIELD_CLIP,
+    ));
+}
+
+fn update_player(
+    mut next_state: ResMut<NextState<State>>,
+    player: Res<Player>,
+    player_triangles: Query<(&PlayerTriangle, &mut Transform)>,
+) {
+    let inner_radius = 1.0 - player.health / player.max_health;
+    for (PlayerTriangle(triangle, cos), mut transform) in player_triangles {
+        match triangle {
+            Triangle::Inner => {
+                transform.scale.x = 1.0 - inner_radius * cos;
+                transform.scale.y = inner_radius;
+            }
+            Triangle::Outer => {
+                transform.scale.x = cos - inner_radius;
+            }
+        }
+    }
+    if player.health <= 0.0 {
+        next_state.set(State::Result);
+    }
+}
+
+fn move_enemies(
+    mut enemies: Query<(Entity, &Enemy, &mut Transform)>,
+    enemies_bvh: Res<EnemiesBvh>,
+    player_displacement: Res<PlayerDisplacement>,
+    time: Res<Time>,
+) {
+    for (entity, enemy, mut transform) in &mut enemies {
+        let radius = enemy.radius;
+        let enemy_position = transform.translation.truncate();
+        let enemy_aabb = Aabb::new(
+            enemy_position - Vec2::splat(radius),
+            enemy_position + Vec2::splat(radius),
+        );
+        let mut enemy_velocity = -10.0 * enemy_position.normalize_or_zero();
+        {
+            let player_distance_squared = enemy_position.length_squared();
+            enemy_velocity *= player_distance_squared - radius * radius;
+            enemy_velocity /= player_distance_squared;
+        }
+        for other_index in enemies_bvh.0.intersect_aabb(&enemy_aabb) {
+            if other_index == entity.index_u32() {
+                continue;
+            }
+            let other_node = enemies_bvh.0.leaf_node(other_index).unwrap();
+            let other_radius = (other_node.maxs().x - other_node.mins().x) / 2.0;
+            let sum_radii = radius + other_radius;
+            let diff = enemy_position - other_node.center();
+            let enemy_distance_squared = diff.length_squared();
+            if enemy_distance_squared < 1000.0 * sum_radii * sum_radii {
+                enemy_velocity += diff / enemy_distance_squared;
+            }
+        }
+        let enemy_position = enemy_position + enemy_velocity * time.delta_secs();
+        let enemy_position = enemy_position - player_displacement.0;
+        let enemy_position =
+            (enemy_position + FIELD_HALF_SIZE).rem_euclid(FIELD_SIZE.as_vec2()) - FIELD_HALF_SIZE;
+        transform.translation = enemy_position.extend(0.0);
+    }
+}
+
+fn update_enemies(
+    mut commands: Commands,
+    mut enemies_bvh: ResMut<EnemiesBvh>,
+    mut enemies_bvh_optimizer: ResMut<EnemiesBvhOptimizer>,
+    mut player: ResMut<Player>,
+    enemies: Query<(Entity, &Enemy, &Transform)>,
+    time: Res<Time>,
+) {
+    enemies_bvh.0.refit(&mut enemies_bvh_optimizer.workspace);
+    enemies_bvh_optimizer.counter += 1;
+    if enemies_bvh_optimizer.counter > 10 {
+        enemies_bvh
+            .0
+            .optimize_incremental(&mut enemies_bvh_optimizer.workspace);
+        enemies_bvh_optimizer.counter = 0;
+    }
+    for (entity, enemy, transform) in &enemies {
+        if enemy.health == 0 {
+            player.kill += enemy.reward;
+            commands.entity(entity).despawn();
+            enemies_bvh.0.remove(entity.index_u32());
+        } else {
+            let size = enemy.radius;
+            let new_pos = transform.translation.truncate();
+            if new_pos.length() < 1.0 {
+                player.health -= time.delta_secs();
+            }
+            let new_aabb = Aabb::new(new_pos - Vec2::splat(size), new_pos + Vec2::splat(size));
+            enemies_bvh.0.insert(new_aabb, entity.index_u32());
+        }
+    }
+}
+
+fn update_enemy_source(
+    mut commands: Commands,
+    enemy_sources: Query<(&mut EnemySource, &mut Transform)>,
+    mut random_source: ResMut<RandomSource>,
+    player_displacement: Res<PlayerDisplacement>,
+    time: Res<Time>,
+) {
+    for (mut enemy_source, mut enemy_source_transform) in enemy_sources {
+        let mut enemy_source_position = enemy_source_transform.translation.truncate();
+
+        let move_timer = enemy_source.move_timer + time.delta();
+        let num_moves = (move_timer.as_nanos() / enemy_source.move_interval.as_nanos()) as u32;
+        enemy_source.move_timer = move_timer - num_moves * enemy_source.move_interval;
+        for _ in 0..num_moves {
+            enemy_source_position += Vec2 {
+                x: random_source.0.random_range(-0.1..=0.1),
+                y: random_source.0.random_range(-0.1..=0.1),
+            };
+        }
+
+        enemy_source_position -= player_displacement.0;
+        enemy_source_position = (enemy_source_position + FIELD_HALF_SIZE)
+            .rem_euclid(FIELD_SIZE.as_vec2())
+            - FIELD_HALF_SIZE;
+
+        let spawn_timer = enemy_source.spawn_timer + time.delta();
+        let num_enemies = (spawn_timer.as_nanos() / enemy_source.spawn_interval.as_nanos()) as u32;
+        enemy_source.spawn_timer = spawn_timer - num_enemies * enemy_source.spawn_interval;
+        for _ in 0..num_enemies {
+            let entity = commands.spawn((
+                Enemy {
+                    radius: enemy_source.radius,
+                    health: enemy_source.health,
+                    reward: enemy_source.reward,
+                },
+                Mesh2d(enemy_source.stroke.clone()),
+                MeshMaterial2d(enemy_source.stroke_color.clone()),
+                Transform::from_translation(enemy_source_position.extend(0.0)),
+            ));
+        }
+
+        enemy_source_transform.translation = enemy_source_position.extend(0.0);
+    }
+}
+
+fn move_bullets(
+    mut commands: Commands,
+    bullets: Query<(Entity, &mut Transform), With<Bullet>>,
+    entities: &Entities,
+    enemies_bvh: Res<EnemiesBvh>,
+    player_displacement: Res<PlayerDisplacement>,
+    time: Res<Time>,
+) {
+    for (bullet_entity, mut bullet_transform) in bullets {
+        let bullet_pos = bullet_transform.translation.truncate();
+        if let Some((enemy_index, (_, enemy_pos))) = enemies_bvh.0.find_best(
+            f32::MAX,
+            |node, _| node.aabb().distance_to_local_point(bullet_pos, true),
+            |index, _| {
+                let aabb = enemies_bvh.0.leaf_node(index).unwrap().aabb();
+                let center = aabb.center();
+                let radius = aabb.half_extents().x;
+                Some((center.distance(bullet_pos) - radius, center))
+            },
+        ) {
+            let relative_pos = enemy_pos - bullet_pos;
+            if relative_pos.length() < 1.0 {
+                let enemy_entity_index = EntityIndex::from_raw_u32(enemy_index).unwrap();
+                let enemy_entity = entities.resolve_from_index(enemy_entity_index);
+                commands.queue(move |world: &mut World| {
+                    if let Ok(mut enemy_entity_mut) = world.get_entity_mut(enemy_entity) {
+                        let mut enemy = enemy_entity_mut.get_mut::<Enemy>().unwrap();
+                        enemy.health = enemy.health.saturating_sub(10);
+                    }
+                    world.despawn(bullet_entity);
+                });
+            } else {
+                let bullet_velocity = 20.0 * relative_pos.normalize_or_zero();
+                bullet_transform.translation +=
+                    (time.delta_secs() * bullet_velocity - player_displacement.0).extend(0.0);
+            }
+        }
+    }
+}
+
+fn spawn_bullets(mut commands: Commands, guns: Query<&mut Gun>, time: Res<Time>) {
+    for mut gun in guns {
+        let mut time = gun.timer + time.delta();
+        while time >= gun.interval {
+            commands.spawn((
+                Bullet,
+                Mesh2d(gun.bullet.clone()),
+                MeshMaterial2d(gun.bullet_color.clone()),
+            ));
+            time -= gun.interval;
+        }
+        gun.timer = time;
+    }
+}
+
+fn setup_result_screen(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+) {
+    commands.spawn((
+        Title,
+        Mesh2d(meshes.add(Rectangle::from_size(VIEW_SIZE))),
+        MeshMaterial2d(materials.add(Color::hsva(0.0, 0.0, 0.0, 0.8))),
+        Transform::from_xyz(0.0, 0.0, 1.0),
+    ));
+}
+
+fn update_result_screen(
+    mut mouse_button_inputs: MessageReader<bevy::input::mouse::MouseButtonInput>,
+    mut next_state: ResMut<NextState<State>>,
+) {
+    for input in mouse_button_inputs.read() {
+        if input.button == MouseButton::Left && input.state == bevy::input::ButtonState::Released {
+            next_state.set(State::Loading);
+        }
+    }
+}
+
+fn update_counters(resource_counter: Query<(&mut Text2d, &Counter)>, player: Res<Player>) {
+    for (mut text, counter) in resource_counter {
+        let value = match *counter {
+            Counter::Kill => player.kill,
+            Counter::Resource(index) => player.resources[index],
+        };
+        text.0 = value.floor().to_string();
+    }
+}
+
+fn reset(
+    mut commands: Commands,
+    mut random_source: ResMut<RandomSource>,
+    asset_handles: Res<AssetHandles>,
+) {
+    commands.despawn_all::<With<Sprite>>();
+    commands.despawn_all::<With<PlayerTriangle>>();
+    commands.despawn_all::<With<EnemySource>>();
+    commands.despawn_all::<With<Enemy>>();
+    commands.despawn_all::<With<Gun>>();
+    commands.despawn_all::<With<Bullet>>();
+    commands.despawn_all::<With<Counter>>();
+
+    let initial_values = (0..FIELD_HEIGHT * FIELD_WIDTH)
+        .map(|_| random_source.0.random())
+        .collect();
+    AsyncComputeTaskPool::get()
+        .spawn(generate_field(initial_values))
+        .detach();
+    commands.insert_resource(RandomSource(StdRng::from_seed(seed())));
+
+    commands.spawn((
+        LoadingCircle,
+        Mesh2d(asset_handles.loading_circle.clone()),
+        MeshMaterial2d(asset_handles.loading_circle_color.clone()),
+        Transform::from_xyz(0.0, 0.0, 2.0),
+    ));
+
+    commands.spawn((
+        Title,
+        Mesh2d(asset_handles.backdrop.clone()),
+        MeshMaterial2d(asset_handles.backdrop_color.clone()),
+        Transform::from_xyz(0.0, 0.0, 1.0),
     ));
 }
