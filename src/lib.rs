@@ -22,7 +22,6 @@ const FIELD_WIDTH: usize = FIELD_SIZE.x as usize;
 const FIELD_HEIGHT: usize = FIELD_SIZE.y as usize;
 const FIELD_HALF_WIDTH: f32 = FIELD_WIDTH as f32 / 2.0;
 const FIELD_HALF_HEIGHT: f32 = FIELD_HEIGHT as f32 / 2.0;
-const FIELD_HALF_SIZE: Vec2 = vec2(FIELD_HALF_WIDTH, FIELD_HALF_HEIGHT);
 const FIELD_CLIP: Vec2 = vec2(48.0, 36.0);
 const FIELD_GENERATION_STEPS: usize = 1024;
 const RESOURCE_COLORS: [Color; 4] = [
@@ -160,6 +159,15 @@ struct PlayerSpeed(f32);
 
 #[derive(Resource)]
 struct PlayerDisplacement(Vec2);
+
+impl PlayerDisplacement {
+    fn adjust(&self, position: &mut Vec2) {
+        let field_size = FIELD_SIZE.as_vec2();
+        let half_size = field_size / 2.0;
+        let relative_position = *position - self.0;
+        *position = (relative_position + half_size).rem_euclid(field_size) - half_size;
+    }
+}
 
 #[derive(Resource)]
 struct PlayerPosition(Vec2);
@@ -767,10 +775,8 @@ fn move_enemies(
                 enemy_velocity += diff / enemy_distance_squared;
             }
         }
-        let enemy_position = enemy_position + enemy_velocity * time.delta_secs();
-        let enemy_position = enemy_position - player_displacement.0;
-        let enemy_position =
-            (enemy_position + FIELD_HALF_SIZE).rem_euclid(FIELD_SIZE.as_vec2()) - FIELD_HALF_SIZE;
+        let mut enemy_position = enemy_position + enemy_velocity * time.delta_secs();
+        player_displacement.adjust(&mut enemy_position);
         transform.translation = enemy_position.extend(0.0);
     }
 }
@@ -828,10 +834,7 @@ fn update_enemy_source(
             };
         }
 
-        enemy_source_position -= player_displacement.0;
-        enemy_source_position = (enemy_source_position + FIELD_HALF_SIZE)
-            .rem_euclid(FIELD_SIZE.as_vec2())
-            - FIELD_HALF_SIZE;
+        player_displacement.adjust(&mut enemy_source_position);
 
         let spawn_timer = enemy_source.spawn_timer + time.delta();
         let num_enemies = (spawn_timer.as_nanos() / enemy_source.spawn_interval.as_nanos()) as u32;
@@ -862,7 +865,7 @@ fn move_bullets(
     time: Res<Time>,
 ) {
     for (bullet_entity, mut bullet_transform) in bullets {
-        let bullet_pos = bullet_transform.translation.truncate();
+        let mut bullet_pos = bullet_transform.translation.truncate();
         if let Some((enemy_index, (_, enemy_pos))) = enemies_bvh.0.find_best(
             f32::MAX,
             |node, _| node.aabb().distance_to_local_point(bullet_pos, true),
@@ -886,10 +889,11 @@ fn move_bullets(
                 });
             } else {
                 let bullet_velocity = 20.0 * relative_pos.normalize_or_zero();
-                bullet_transform.translation +=
-                    (time.delta_secs() * bullet_velocity - player_displacement.0).extend(0.0);
+                bullet_pos += time.delta_secs() * bullet_velocity;
             }
         }
+        player_displacement.adjust(&mut bullet_pos);
+        bullet_transform.translation = bullet_pos.extend(0.0);
     }
 }
 
