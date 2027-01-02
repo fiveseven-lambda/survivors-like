@@ -61,8 +61,11 @@ pub fn app() {
         .add_systems(Update, update_direction.run_if(on_message::<CursorMoved>))
         .add_systems(Update, command.run_if(in_state(State::Running)))
         .add_systems(Update, move_player.in_set(Running))
-        .add_systems(Update, update_player.in_set(Running))
-        .add_systems(Update, (move_enemies, update_enemies).in_set(Running))
+        .add_systems(Update, update_player.run_if(in_state(State::Running)))
+        .add_systems(
+            Update,
+            (move_enemies, update_enemies).chain().in_set(Running),
+        )
         .add_systems(Update, update_enemy_source.in_set(Running))
         .add_systems(Update, move_bullets.in_set(Running))
         .add_systems(Update, spawn_bullets.in_set(Running))
@@ -70,10 +73,12 @@ pub fn app() {
         .add_systems(OnEnter(State::Result), setup_result_screen)
         .add_systems(Update, update_result_screen.run_if(in_state(State::Result)))
         .add_systems(OnExit(State::Result), reset)
-        .insert_resource(RandomSource(StdRng::from_seed(seed())))
         .configure_sets(
             Update,
-            Running.run_if(in_state(State::Running)).after(command),
+            Running
+                .run_if(in_state(State::Running))
+                .after(command)
+                .before(update_player),
         )
         .insert_state(State::Loading)
         .run();
@@ -905,13 +910,20 @@ fn spawn_bullets(mut commands: Commands, guns: Query<&mut Gun>, time: Res<Time>)
 
 fn setup_result_screen(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<ColorMaterial>>,
+    mut random_source: ResMut<RandomSource>,
+    asset_handles: Res<AssetHandles>,
 ) {
+    let initial_values = (0..FIELD_HEIGHT * FIELD_WIDTH)
+        .map(|_| random_source.0.random())
+        .collect();
+    AsyncComputeTaskPool::get()
+        .spawn(generate_field(initial_values))
+        .detach();
+
     commands.spawn((
         Title,
-        Mesh2d(meshes.add(Rectangle::from_size(VIEW_SIZE))),
-        MeshMaterial2d(materials.add(Color::hsva(0.0, 0.0, 0.0, 0.8))),
+        Mesh2d(asset_handles.backdrop.clone()),
+        MeshMaterial2d(asset_handles.backdrop_color.clone()),
         Transform::from_xyz(0.0, 0.0, 1.0),
     ));
 }
@@ -937,11 +949,7 @@ fn update_counters(resource_counter: Query<(&mut Text2d, &Counter)>, player: Res
     }
 }
 
-fn reset(
-    mut commands: Commands,
-    mut random_source: ResMut<RandomSource>,
-    asset_handles: Res<AssetHandles>,
-) {
+fn reset(mut commands: Commands, asset_handles: Res<AssetHandles>) {
     commands.despawn_all::<With<Sprite>>();
     commands.despawn_all::<With<PlayerTriangle>>();
     commands.despawn_all::<With<EnemySource>>();
@@ -950,25 +958,10 @@ fn reset(
     commands.despawn_all::<With<Bullet>>();
     commands.despawn_all::<With<Counter>>();
 
-    let initial_values = (0..FIELD_HEIGHT * FIELD_WIDTH)
-        .map(|_| random_source.0.random())
-        .collect();
-    AsyncComputeTaskPool::get()
-        .spawn(generate_field(initial_values))
-        .detach();
-    commands.insert_resource(RandomSource(StdRng::from_seed(seed())));
-
     commands.spawn((
         LoadingCircle,
         Mesh2d(asset_handles.loading_circle.clone()),
         MeshMaterial2d(asset_handles.loading_circle_color.clone()),
         Transform::from_xyz(0.0, 0.0, 2.0),
-    ));
-
-    commands.spawn((
-        Title,
-        Mesh2d(asset_handles.backdrop.clone()),
-        MeshMaterial2d(asset_handles.backdrop_color.clone()),
-        Transform::from_xyz(0.0, 0.0, 1.0),
     ));
 }
